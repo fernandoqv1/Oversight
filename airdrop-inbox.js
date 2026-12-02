@@ -21,6 +21,9 @@ const DEFAULT_POLL_MS = 1000;
  * @param {string[]} options.extensions Allowed extensions, without the dot.
  * @param {(file: { localPath: string, name: string, sizeBytes: number }) => any} options.onFile
  *        Called once per received file; may be async. A rejection skips that file.
+ * @param {() => any} [options.onArrival]
+ *        Called as soon as a new file is first seen, before it has finished
+ *        arriving (onFile follows once it is complete).
  * @param {number} [options.maxFiles]   Stop accepting after this many files.
  * @param {string} [options.watchDir]   Folder to watch (defaults to ~/Downloads).
  * @param {number} [options.pollMs]
@@ -68,6 +71,9 @@ async function startAirdropInbox(options) {
       // Only take a file once it has stopped changing between two polls, so a
       // transfer that is still being written is never copied half-finished.
       const signature = `${stat.size}:${stat.mtimeMs}`;
+      if (!lastSeen.has(name) && options.onArrival) {
+        try { options.onArrival(); } catch { /* notification only */ }
+      }
       if (lastSeen.get(name) === signature) {
         ready.push({ name, arrivedMs: stat.birthtimeMs });
       } else {

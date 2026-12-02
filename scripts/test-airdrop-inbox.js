@@ -29,6 +29,7 @@ async function withInbox(options, run) {
     extensions: ['jpg', 'heic', 'pdf'],
     pollMs: POLL_MS,
     maxFiles: options.maxFiles,
+    onArrival: options.onArrival,
     onFile: options.onFile ? (file) => options.onFile(file, received) : (file) => { received.push(file); },
   });
   try {
@@ -87,6 +88,17 @@ const tests = {
       await settle();
       assert.strictEqual(received.length, 1);
       assert.strictEqual(fs.readFileSync(received[0].localPath, 'utf8').length, 13);
+    });
+  },
+
+  async 'reports each arrival once, before the file is delivered'() {
+    const events = [];
+    const onFile = (file) => { events.push(`file:${file.name}`); };
+    await withInbox({ onArrival: () => events.push('arrival'), onFile }, async ({ watchDir }) => {
+      fs.writeFileSync(path.join(watchDir, 'notes.txt'), 'ignored');
+      fs.writeFileSync(path.join(watchDir, 'a.jpg'), 'a');
+      await settle();
+      assert.deepStrictEqual(events, ['arrival', 'file:a.jpg']);
     });
   },
 

@@ -2455,22 +2455,104 @@ function describeAirdropStartError(err) {
   return (err && err.message) || 'Could not watch the Downloads folder.';
 }
 
+// Counts (action 'count') or closes (action 'close') Finder windows showing the
+// given folder. Needs the one-time macOS permission to control Finder; rejects
+// if that is denied.
+const FINDER_FOLDER_WINDOWS_SCRIPT = `
+on run argv
+  set shouldClose to (item 1 of argv) is "close"
+  set targetFolder to (POSIX file (item 2 of argv)) as alias
+  set found to 0
+  tell application "Finder"
+    repeat with w in (get every Finder window)
+      try
+        if (target of w as alias) is targetFolder then
+          set found to found + 1
+          if shouldClose then close w
+        end if
+      end try
+    end repeat
+  end tell
+  return found
+end run`;
+
+function runFinderFolderWindows(action, folder, timeoutMs) {
+  // Finder's windows belong to the real home folder. A dev launch with a
+  // redirected home (CFFIXED_USER_HOME, see AGENTS.md) must not leak into the
+  // script, or the real Downloads window is mistaken for the redirected one.
+  const { CFFIXED_USER_HOME: _redirectedHome, ...env } = process.env;
+  return new Promise((resolve, reject) => {
+    require('child_process').execFile(
+      'osascript', ['-e', FINDER_FOLDER_WINDOWS_SCRIPT, action, folder], { timeout: timeoutMs, env },
+      (err, stdout) => (err ? reject(err) : resolve(Number(String(stdout).trim()) || 0))
+    );
+  });
+}
+
+// macOS has no setting to stop Finder from opening the Downloads window and
+// taking focus when an AirDrop arrives, so undo it: bring Oversight back to the
+// front and close that window. A Downloads window the inspector already had
+// open when the import started is left alone, as is everything if Oversight
+// is not allowed to control Finder (then it only takes focus back).
+function createFinderDismisser(sender) {
+  const downloadsDir = app.getPath('downloads');
+  // Long timeout: the first call may be waiting on the macOS permission prompt.
+  const hadDownloadsWindow = runFinderFolderWindows('count', downloadsDir, 120000).then(
+    (count) => count > 0,
+    (err) => {
+      console.warn('[airdrop-import] cannot control Finder; its window will stay open:', err.message.trim());
+      return null;
+    }
+  );
+  const refocus = () => {
+    if (sender.isDestroyed()) return;
+    const win = BrowserWindow.fromWebContents(sender);
+    app.focus({ steal: true });
+    if (win) { win.show(); win.focus(); }
+  };
+  let queue = Promise.resolve();
+  return () => {
+    queue = queue.then(async () => {
+      refocus();
+      if ((await hadDownloadsWindow) !== false) return;
+      try {
+        await runFinderFolderWindows('close', downloadsDir, 10000);
+      } catch (err) {
+        console.warn('[airdrop-import] could not close the Finder window:', err.message.trim());
+      }
+      // Closing Finder's window can hand focus to whichever app was active
+      // before it, so claim it again.
+      refocus();
+    });
+  };
+}
+
 // Starts watching Downloads for one import session. tempFolder is the flow's
 // existing temp root, so read-imported-photo / copy-file-to-project accept the
 // copied files exactly as they do for Wi-Fi Direct uploads.
-async function startAirdropImport(kind, tempFolder, extensions, maxFiles, onFile) {
+async function startAirdropImport(kind, sender, tempFolder, extensions, maxFiles, onFile) {
   stopAirdropInbox(kind);
   try {
     const destDir = path.join(app.getPath('temp'), tempFolder, Date.now().toString());
     await fs.mkdir(destDir, { recursive: true });
     const { startAirdropInbox } = require('./airdrop-inbox');
-    airdropInboxes[kind] = await startAirdropInbox({
+    let dismissFinder = () => {};
+    const inbox = await startAirdropInbox({
       watchDir: app.getPath('downloads'),
       destDir,
       extensions,
       maxFiles,
-      onFile,
+      // Finder opens when the transfer completes, which can be before or after
+      // the file is first seen here, so dismiss it at both points.
+      onArrival: () => dismissFinder(),
+      onFile: async (file) => {
+        await onFile(file);
+        dismissFinder();
+      },
     });
+    // Only once Downloads is readable, so a failed start asks for nothing more.
+    dismissFinder = createFinderDismisser(sender);
+    airdropInboxes[kind] = inbox;
     return { success: true, mode: 'airdrop', macName: await getMacComputerName(), maxFiles };
   } catch (err) {
     console.error(`[airdrop-import] ${kind} start error:`, err);
@@ -2480,7 +2562,7 @@ async function startAirdropImport(kind, tempFolder, extensions, maxFiles, onFile
 
 function startAirdropPhotoImport(sender) {
   let photoCount = 0;
-  return startAirdropImport('photo', 'oversight-wireless-import', AIRDROP_PHOTO_EXTENSIONS, AIRDROP_MAX_PHOTOS, async ({ localPath }) => {
+  return startAirdropImport('photo', sender, 'oversight-wireless-import', AIRDROP_PHOTO_EXTENSIONS, AIRDROP_MAX_PHOTOS, async ({ localPath }) => {
     // Same normalization as the upload server: HEIC -> JPEG, EXIF rotation.
     const normalizedPath = await normalizePhonePhotoFile(localPath);
     if (sender.isDestroyed()) { stopAirdropInbox('photo'); return; }
@@ -2494,7 +2576,7 @@ function startAirdropPhotoImport(sender) {
 }
 
 function startAirdropDocumentImport(sender) {
-  return startAirdropImport('doc', 'oversight-wireless-docs', AIRDROP_DOCUMENT_EXTENSIONS, undefined, async ({ localPath, name, sizeBytes }) => {
+  return startAirdropImport('doc', sender, 'oversight-wireless-docs', AIRDROP_DOCUMENT_EXTENSIONS, undefined, async ({ localPath, name, sizeBytes }) => {
     let docPath = localPath;
     let docName = name;
     let docSize = sizeBytes;
