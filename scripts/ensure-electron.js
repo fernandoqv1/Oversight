@@ -4,7 +4,9 @@ const path = require('path');
 const os = require('os');
 
 function electronExeName() {
-  return process.platform === 'win32' ? 'electron.exe' : 'electron';
+  if (process.platform === 'win32') return 'electron.exe';
+  if (process.platform === 'darwin') return path.join('Electron.app', 'Contents', 'MacOS', 'Electron');
+  return 'electron';
 }
 
 function electronDir(root) {

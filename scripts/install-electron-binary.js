@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /**
- * Downloads and extracts Electron using adm-zip (reliable on Windows).
- * electron/install.js uses extract-zip, which can leave a partial dist/ on some systems.
+ * Downloads and extracts Electron.
+ * Windows/Linux: adm-zip (more reliable than extract-zip on Windows).
+ * macOS: system `unzip` — adm-zip corrupts the Electron Framework bundle
+ * (symlinks and Mach-O binaries) inside Electron.app.
  */
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawnSync } = require('child_process');
 
 const root = process.argv[2] || path.join(__dirname, '..');
 const electronDir = path.join(root, 'node_modules', 'electron');
@@ -14,10 +17,18 @@ const { version } = require(path.join(electronDir, 'package.json'));
 const { downloadArtifact } = require(
   require.resolve('@electron/get', { paths: [electronDir] })
 );
-const AdmZip = require('adm-zip');
 
 function exeName() {
-  return process.platform === 'win32' ? 'electron.exe' : 'electron';
+  if (process.platform === 'win32') return 'electron.exe';
+  if (process.platform === 'darwin') return path.join('Electron.app', 'Contents', 'MacOS', 'Electron');
+  return 'electron';
+}
+
+/** Relative path written to path.txt (posix-style for Electron's index.js). */
+function pathTxtValue() {
+  if (process.platform === 'win32') return 'electron.exe';
+  if (process.platform === 'darwin') return 'Electron.app/Contents/MacOS/Electron';
+  return 'electron';
 }
 
 function distDir() {
@@ -34,13 +45,23 @@ function extractZip(zipPath, destDir) {
     fs.rmSync(destDir, { recursive: true, force: true });
   }
   fs.mkdirSync(destDir, { recursive: true });
-  const zip = new AdmZip(zipPath);
-  zip.extractAllTo(destDir, true);
+
+  if (process.platform !== 'darwin') {
+    const AdmZip = require('adm-zip');
+    const zip = new AdmZip(zipPath);
+    zip.extractAllTo(destDir, true);
+    return;
+  }
+
+  const result = spawnSync('unzip', ['-q', zipPath, '-d', destDir], { stdio: 'inherit' });
+  if (result.status !== 0) {
+    throw new Error(`unzip failed with status ${result.status}`);
+  }
 }
 
 function writeMarkers() {
   fs.mkdirSync(distDir(), { recursive: true });
-  fs.writeFileSync(path.join(electronDir, 'path.txt'), exeName());
+  fs.writeFileSync(path.join(electronDir, 'path.txt'), pathTxtValue());
   fs.writeFileSync(path.join(distDir(), 'version'), version);
 }
 
@@ -69,6 +90,11 @@ async function main() {
     extractZip(zipPath, dir);
     const exe = path.join(dir, exeName());
     if (fs.existsSync(exe)) {
+      try {
+        fs.chmodSync(exe, 0o755);
+      } catch {
+        /* ignore chmod failures */
+      }
       writeMarkers();
       console.log('Electron ready:', exe);
       return;
