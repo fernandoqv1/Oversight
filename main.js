@@ -195,6 +195,7 @@ function createWindow() {
 }
 
 app.on('will-quit', () => {
+  stopContinuityScan();
   if (wifiDirectPrestart) {
     try { wifiDirectPrestart.proc.kill(); } catch { /* ignore */ }
     wifiDirectPrestart = null;
@@ -2489,6 +2490,14 @@ function runFinderFolderWindows(action, folder, timeoutMs) {
   });
 }
 
+// Brings the window that owns `sender` back in front of other apps.
+function focusSenderWindow(sender) {
+  if (sender.isDestroyed()) return;
+  const win = BrowserWindow.fromWebContents(sender);
+  app.focus({ steal: true });
+  if (win) { win.show(); win.focus(); }
+}
+
 // macOS has no setting to stop Finder from opening the Downloads window and
 // taking focus when an AirDrop arrives, so undo it: bring Oversight back to the
 // front and close that window. A Downloads window the inspector already had
@@ -2504,12 +2513,7 @@ function createFinderDismisser(sender) {
       return null;
     }
   );
-  const refocus = () => {
-    if (sender.isDestroyed()) return;
-    const win = BrowserWindow.fromWebContents(sender);
-    app.focus({ steal: true });
-    if (win) { win.show(); win.focus(); }
-  };
+  const refocus = () => focusSenderWindow(sender);
   let queue = Promise.resolve();
   return () => {
     queue = queue.then(async () => {
@@ -2575,7 +2579,13 @@ function startAirdropPhotoImport(sender) {
   });
 }
 
-function startAirdropDocumentImport(sender) {
+async function startAirdropDocumentImport(sender) {
+  const result = await startAirdropDocumentInbox(sender);
+  if (result.success) result.scanAvailable = await isContinuityScanAvailable();
+  return result;
+}
+
+function startAirdropDocumentInbox(sender) {
   return startAirdropImport('doc', sender, 'oversight-wireless-docs', AIRDROP_DOCUMENT_EXTENSIONS, undefined, async ({ localPath, name, sizeBytes }) => {
     let docPath = localPath;
     let docName = name;
@@ -2597,6 +2607,109 @@ function startAirdropDocumentImport(sender) {
     });
   });
 }
+
+// ---------- Scan with iPhone (macOS Continuity Camera) ----------
+// The document import modal on macOS can also open the iPhone's live document
+// scanner. Electron has no API for that, so a small native helper
+// (mac-helpers/continuity-scan.swift, built by scripts/build-mac-helpers.js)
+// shows the system "Import from iPhone" menu at the pointer and writes the
+// scan it gets back into a temp folder. Scans are delivered through the same
+// wireless-document-received event as AirDropped documents.
+
+const CONTINUITY_SCAN_HELPER = path.join(__dirname, 'mac-helpers', 'bin', 'continuity-scan');
+let continuityScanProc = null;
+
+function stopContinuityScan() {
+  if (continuityScanProc) {
+    try { continuityScanProc.kill(); } catch { /* ignore */ }
+    continuityScanProc = null;
+  }
+}
+
+async function isContinuityScanAvailable() {
+  try {
+    await fs.access(CONTINUITY_SCAN_HELPER, require('fs').constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Runs one scan. Resolves when the helper exits: { success, count } with the
+// number of documents delivered, { success, cancelled } if the inspector
+// dismissed the menu or the scan was stopped, or { success: false, error }.
+async function scanDocumentWithIphone(sender) {
+  if (!airdropInboxes.doc) return { success: false, error: 'The document import window is not open.' };
+  if (!(await isContinuityScanAvailable())) {
+    return { success: false, error: 'Scan with iPhone is not installed. Run "npm install" with the Xcode command line tools present.' };
+  }
+  stopContinuityScan();
+
+  const destDir = path.join(app.getPath('temp'), 'oversight-wireless-docs', `${Date.now()}-scan`);
+  await fs.mkdir(destDir, { recursive: true });
+
+  const proc = spawn(CONTINUITY_SCAN_HELPER, [destDir], { stdio: ['ignore', 'pipe', 'inherit'] });
+  continuityScanProc = proc;
+
+  let delivered = 0;
+  let cancelled = false;
+  let errorMessage = '';
+  const handleEvent = async (evt) => {
+    if (evt.event === 'cancelled') cancelled = true;
+    if (evt.event === 'error') errorMessage = evt.message || 'The scan failed.';
+    if (evt.event !== 'file') return;
+    const { size } = await fs.stat(evt.path);
+    if (sender.isDestroyed()) return;
+    const ext = path.extname(evt.name).slice(1).toLowerCase();
+    sender.send('wireless-document-received', {
+      localPath: evt.path,
+      name: evt.name,
+      mimeType: AIRDROP_DOCUMENT_MIME_TYPES[ext] || 'application/octet-stream',
+      sizeBytes: size,
+    });
+    delivered += 1;
+  };
+
+  // One JSON object per line; handled in order so `delivered` is final at exit.
+  let handled = Promise.resolve();
+  require('readline').createInterface({ input: proc.stdout }).on('line', (line) => {
+    handled = handled.then(() => handleEvent(JSON.parse(line))).catch((err) => {
+      console.warn('[continuity-scan] ignored helper output:', line, err.message);
+    });
+  });
+
+  return new Promise((resolve) => {
+    proc.on('error', (err) => {
+      if (continuityScanProc === proc) continuityScanProc = null;
+      resolve({ success: false, error: `Could not start the iPhone scanner: ${err.message}` });
+    });
+    proc.on('close', async (_code, signal) => {
+      await handled;
+      const stoppedByApp = continuityScanProc !== proc; // stopContinuityScan() cleared it
+      if (!stoppedByApp) continuityScanProc = null;
+      // The helper was frontmost while its menu / scan prompt was showing.
+      if (!stoppedByApp) focusSenderWindow(sender);
+      if (delivered > 0) resolve({ success: true, count: delivered });
+      else if (cancelled || stoppedByApp || signal) resolve({ success: true, cancelled: true, count: 0 });
+      else resolve({ success: false, error: errorMessage || 'The scan did not complete.' });
+    });
+  });
+}
+
+ipcMain.handle('scan-document-with-iphone', async (event) => {
+  if (process.platform !== 'darwin') return { success: false, error: 'Scan with iPhone is only available on macOS.' };
+  try {
+    return await scanDocumentWithIphone(event.sender);
+  } catch (err) {
+    console.error('[scan-document-with-iphone] error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('cancel-document-scan', async () => {
+  stopContinuityScan();
+  return { success: true };
+});
 
 // ---------- Wireless Photo Import (Wi-Fi Direct Legacy AP + HTTP upload) ----------
 
@@ -3943,6 +4056,7 @@ ipcMain.handle('start-wireless-document-import', async (event) => {
 ipcMain.handle('stop-wireless-document-import', async () => {
   if (process.platform === 'darwin') {
     stopAirdropInbox('doc');
+    stopContinuityScan();
     return { success: true };
   }
   try {

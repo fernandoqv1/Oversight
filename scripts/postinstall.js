@@ -71,6 +71,7 @@ if (fs.existsSync(fontSourceDir)) {
 }
 
 ensureElectron(root);
+require('./build-mac-helpers').buildMacHelpers(root);
 
 try {
   const { spawnSync } = require('child_process');

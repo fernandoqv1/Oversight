@@ -8597,6 +8597,56 @@ function getMimeTypeFromExt(ext, fileName) {
 }
 
 /**
+ * "Scan with iPhone" block for the macOS document import modal. The button
+ * opens the system menu listing nearby iPhones; choosing Scan Documents there
+ * starts the phone's live scanner, and the scan arrives through the modal's
+ * onWirelessDocumentReceived listener like an AirDropped document.
+ */
+function buildIphoneScanSection() {
+    const section = document.createElement('div');
+    section.style.cssText = 'padding:1rem 1.25rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:0.5rem;margin-bottom:1.25rem;';
+    section.innerHTML = `
+        <p class="text-sm font-semibold text-gray-700 mb-2">Or scan a paper document</p>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="wdoc-scan-btn">Scan with iPhone</button>
+            <span id="wdoc-scan-hint" class="text-xs text-gray-500" style="flex:1;min-width:200px;"></span>
+        </div>
+    `;
+    const button = section.querySelector('#wdoc-scan-btn');
+    const hint = section.querySelector('#wdoc-scan-hint');
+    const idleHint = 'Opens the document scanner on your iPhone. The scan appears below.';
+    const setHint = (text, isError) => {
+        hint.textContent = text;
+        hint.style.color = isError ? '#dc2626' : '';
+    };
+    setHint(idleHint, false);
+
+    let scanning = false;
+    button.addEventListener('click', async () => {
+        if (scanning) {
+            // A scan abandoned on the phone reports nothing back, so the
+            // inspector ends the wait here.
+            await window.electronAPI.cancelDocumentScan().catch(() => {});
+            return;
+        }
+        scanning = true;
+        button.textContent = 'Cancel Scan';
+        setHint('Choose Scan Documents under your iPhone, scan the pages, then tap Save on the phone.', false);
+        let result;
+        try {
+            result = await window.electronAPI.scanDocumentWithIphone();
+        } catch (err) {
+            result = { success: false, error: err.message };
+        }
+        scanning = false;
+        button.textContent = 'Scan with iPhone';
+        if (result?.success) setHint(idleHint, false);
+        else setHint(result?.error || 'The scan did not complete.', true);
+    });
+    return section;
+}
+
+/**
  * Open the wireless document import modal (Wi-Fi Direct + phone browser scanner).
  */
 async function openWirelessDocumentImportModal() {
@@ -8714,6 +8764,9 @@ async function openWirelessDocumentImportModal() {
             shareStep: 'On your iPhone, open the document or photo and tap <strong>Share</strong>.',
             arrivalStep: 'Documents appear below so you can name them.',
         });
+        if (startResult.scanAvailable && window.electronAPI.scanDocumentWithIphone) {
+            airdropInfo.appendChild(buildIphoneScanSection());
+        }
         airdropInfo.style.display = '';
     } else {
         wifiQrImg.src = startResult.wifiQr;

@@ -1,10 +1,12 @@
 const path = require('path');
 const { spawn } = require('child_process');
 const { ensureElectron, getElectronDistEnv } = require('./ensure-electron');
+const { buildMacHelpers } = require('./build-mac-helpers');
 
 const root = path.join(__dirname, '..');
 
 ensureElectron(root);
+buildMacHelpers(root);
 
 Object.assign(process.env, getElectronDistEnv(root));
 

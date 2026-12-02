@@ -5,6 +5,7 @@ bin/libimobiledevice-suite.zip
 bin/libimobiledevice-tmp/
 bin/libimobiledevice-download/
 bin/thumb-test*/
+mac-helpers/bin/
 dist/
 dist-*/
 dist-packaged/

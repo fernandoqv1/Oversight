@@ -89,4 +89,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('wireless-document-received', listener);
     return () => ipcRenderer.removeListener('wireless-document-received', listener);
   },
+  // macOS: open the iPhone's document scanner (Continuity Camera); scans
+  // arrive through onWirelessDocumentReceived.
+  scanDocumentWithIphone: () => ipcRenderer.invoke('scan-document-with-iphone'),
+  cancelDocumentScan: () => ipcRenderer.invoke('cancel-document-scan'),
 });
