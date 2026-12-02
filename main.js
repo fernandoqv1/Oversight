@@ -233,14 +233,17 @@ app.whenReady().then(() => {
 
   // Kill orphaned bridge processes from a previous crash, then pre-start
   // Wi-Fi Direct so the AP is ready before the inspector presses the button.
-  require('child_process').exec(
-    'powershell -NoProfile -NonInteractive -Command "' +
-    'Get-WmiObject Win32_Process | ' +
-    'Where-Object { $_.Name -eq \'powershell.exe\' -and $_.CommandLine -like \'*wifi-direct-bridge*\' } | ' +
-    'ForEach-Object { $_.Terminate() }"',
-    { windowsHide: true, timeout: 8000 },
-    () => preStartWifiDirect()
-  );
+  // Windows-only: the bridge is PowerShell (macOS imports over AirDrop instead).
+  if (process.platform === 'win32') {
+    require('child_process').exec(
+      'powershell -NoProfile -NonInteractive -Command "' +
+      'Get-WmiObject Win32_Process | ' +
+      'Where-Object { $_.Name -eq \'powershell.exe\' -and $_.CommandLine -like \'*wifi-direct-bridge*\' } | ' +
+      'ForEach-Object { $_.Terminate() }"',
+      { windowsHide: true, timeout: 8000 },
+      () => preStartWifiDirect()
+    );
+  }
 });
 
 ipcMain.handle('check-for-updates', async () => {
@@ -2407,9 +2410,116 @@ ipcMain.handle('convert-image-for-upload', async (_event, byteArray, fileName) =
   }
 });
 
+// ---------- AirDrop import (macOS) ----------
+// macOS has no Wi-Fi Direct bridge. There the photo and document import flows
+// below watch the Downloads folder (where AirDrop saves) instead of hosting the
+// AP + upload page, and emit the same wireless-*-received events, so the
+// renderer's received list / naming / save logic is shared with Windows.
+
+const AIRDROP_PHOTO_EXTENSIONS = ['jpg', 'jpeg', 'png', 'heic', 'heif'];
+const AIRDROP_DOCUMENT_EXTENSIONS = ['pdf', 'docx', 'doc', 'png', 'jpg', 'jpeg', 'heic'];
+const AIRDROP_MAX_PHOTOS = 5; // same per-session cap as startUploadServer
+const AIRDROP_DOCUMENT_MIME_TYPES = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  doc: 'application/msword',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+};
+
+const airdropInboxes = { photo: null, doc: null };
+
+function stopAirdropInbox(kind) {
+  if (airdropInboxes[kind]) {
+    airdropInboxes[kind].stop();
+    airdropInboxes[kind] = null;
+  }
+}
+
+// The name the inspector picks in the iPhone's AirDrop sheet.
+function getMacComputerName() {
+  return new Promise((resolve) => {
+    require('child_process').execFile('scutil', ['--get', 'ComputerName'], { timeout: 3000 }, (err, stdout) => {
+      const name = err ? '' : String(stdout || '').trim();
+      resolve(name || require('os').hostname().replace(/\.local$/i, ''));
+    });
+  });
+}
+
+function describeAirdropStartError(err) {
+  if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+    return 'Oversight cannot read the Downloads folder, where AirDrop saves files. '
+      + 'Allow access under System Settings > Privacy & Security > Files and Folders, then try again.';
+  }
+  return (err && err.message) || 'Could not watch the Downloads folder.';
+}
+
+// Starts watching Downloads for one import session. tempFolder is the flow's
+// existing temp root, so read-imported-photo / copy-file-to-project accept the
+// copied files exactly as they do for Wi-Fi Direct uploads.
+async function startAirdropImport(kind, tempFolder, extensions, maxFiles, onFile) {
+  stopAirdropInbox(kind);
+  try {
+    const destDir = path.join(app.getPath('temp'), tempFolder, Date.now().toString());
+    await fs.mkdir(destDir, { recursive: true });
+    const { startAirdropInbox } = require('./airdrop-inbox');
+    airdropInboxes[kind] = await startAirdropInbox({
+      watchDir: app.getPath('downloads'),
+      destDir,
+      extensions,
+      maxFiles,
+      onFile,
+    });
+    return { success: true, mode: 'airdrop', macName: await getMacComputerName(), maxFiles };
+  } catch (err) {
+    console.error(`[airdrop-import] ${kind} start error:`, err);
+    return { success: false, mode: 'airdrop', error: describeAirdropStartError(err) };
+  }
+}
+
+function startAirdropPhotoImport(sender) {
+  let photoCount = 0;
+  return startAirdropImport('photo', 'oversight-wireless-import', AIRDROP_PHOTO_EXTENSIONS, AIRDROP_MAX_PHOTOS, async ({ localPath }) => {
+    // Same normalization as the upload server: HEIC -> JPEG, EXIF rotation.
+    const normalizedPath = await normalizePhonePhotoFile(localPath);
+    if (sender.isDestroyed()) { stopAirdropInbox('photo'); return; }
+    sender.send('wireless-photo-received', {
+      localPath: normalizedPath,
+      name: path.basename(normalizedPath),
+      index: photoCount,
+    });
+    photoCount += 1;
+  });
+}
+
+function startAirdropDocumentImport(sender) {
+  return startAirdropImport('doc', 'oversight-wireless-docs', AIRDROP_DOCUMENT_EXTENSIONS, undefined, async ({ localPath, name, sizeBytes }) => {
+    let docPath = localPath;
+    let docName = name;
+    let docSize = sizeBytes;
+    if (path.extname(name).toLowerCase() === '.heic') {
+      // The document viewer cannot display HEIC (the iPhone camera default),
+      // so store it as the JPEG the photo flow produces.
+      docPath = await normalizePhonePhotoFile(localPath);
+      docName = `${path.basename(name, path.extname(name))}${path.extname(docPath)}`;
+      docSize = (await fs.stat(docPath)).size;
+    }
+    if (sender.isDestroyed()) { stopAirdropInbox('doc'); return; }
+    const ext = path.extname(docName).slice(1).toLowerCase();
+    sender.send('wireless-document-received', {
+      localPath: docPath,
+      name: docName,
+      mimeType: AIRDROP_DOCUMENT_MIME_TYPES[ext] || 'application/octet-stream',
+      sizeBytes: docSize,
+    });
+  });
+}
+
 // ---------- Wireless Photo Import (Wi-Fi Direct Legacy AP + HTTP upload) ----------
 
 ipcMain.handle('start-wireless-import', async (event) => {
+  if (process.platform === 'darwin') return startAirdropPhotoImport(event.sender);
   try {
     // Tear down any pre-existing session
     if (wirelessImportServer) {
@@ -2498,6 +2608,10 @@ ipcMain.handle('start-wireless-import', async (event) => {
 let wirelessImportPort = null;
 
 ipcMain.handle('stop-wireless-import', async () => {
+  if (process.platform === 'darwin') {
+    stopAirdropInbox('photo');
+    return { success: true };
+  }
   try {
     wirelessImportSessionActive = false; // stop the watchdog from restarting the AP
     if (wirelessImportServer) {
@@ -3691,6 +3805,7 @@ ipcMain.handle('check-wireless-client-connected', async () => {
 });
 
 ipcMain.handle('start-wireless-document-import', async (event) => {
+  if (process.platform === 'darwin') return startAirdropDocumentImport(event.sender);
   try {
     if (wirelessDocServer) { try { wirelessDocServer.close(); } catch { /* ignore */ } wirelessDocServer = null; }
 
@@ -3744,6 +3859,10 @@ ipcMain.handle('start-wireless-document-import', async (event) => {
 });
 
 ipcMain.handle('stop-wireless-document-import', async () => {
+  if (process.platform === 'darwin') {
+    stopAirdropInbox('doc');
+    return { success: true };
+  }
   try {
     wirelessDocSessionActive = false; // stop the watchdog from restarting the AP
     if (wirelessDocServer) { try { wirelessDocServer.close(); } catch { /* ignore */ } wirelessDocServer = null; }

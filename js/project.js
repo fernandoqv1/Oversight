@@ -6417,12 +6417,36 @@ function openPhoneImportModal(logDate, onImportComplete) {
     initPhoneImport();
 }
 
+// macOS has no Wi-Fi Direct bridge, so the import modals receive over AirDrop
+// there. The main process decides (start result has mode: 'airdrop'); this is
+// only used to pick the placeholder shown before that answer arrives.
+function isMacDesktop() {
+    return /Mac/i.test(navigator.platform || '');
+}
+
+/** AirDrop instructions shown in the import modals when mode is 'airdrop'. */
+function airdropInstructionsHtml(macName, { title, shareStep, arrivalStep }) {
+    const target = macName ? `<strong>${escapeHtml(macName)}</strong>` : 'this Mac';
+    return `
+        <div style="padding:1rem 1.25rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:0.5rem;margin-bottom:1.25rem;">
+            <p class="text-sm font-semibold text-gray-700 mb-2">${escapeHtml(title)}</p>
+            <ol class="text-sm text-gray-600" style="list-style:decimal;padding-left:1.25rem;line-height:1.9;margin:0;">
+                <li>${shareStep}</li>
+                <li>Tap <strong>AirDrop</strong>, then choose ${target}.</li>
+                <li>${escapeHtml(arrivalStep)}</li>
+            </ol>
+            <p class="text-xs text-gray-400" style="margin:0.5rem 0 0;">AirDrop saves to this Mac&rsquo;s Downloads folder; the originals stay there.</p>
+        </div>
+    `;
+}
+
 async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
     if (!window.electronAPI?.startWirelessImport) {
         showNotification('Wireless import is not available in this version.', true);
         return;
     }
 
+    const onMac = isMacDesktop();
     const modal = document.createElement('div');
     modal.className = 'modal active';
     modal.style.zIndex = '10001';
@@ -6433,14 +6457,14 @@ async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
                 <div class="flex items-center justify-center py-10">
                     <div class="text-center">
                         <div style="width:40px;height:40px;border:3px solid #e5e7eb;border-top-color:#6366f1;border-radius:50%;animation:spin 0.8s linear infinite;margin:0 auto;"></div>
-                        <p class="text-sm text-gray-500 mt-3">Starting wireless connection&#8230;</p>
-                        <p class="text-xs mt-3" style="color:#d97706;max-width:260px;margin-left:auto;margin-right:auto;">&#128246; Make sure Wi-Fi is turned <strong>ON</strong> on your phone before scanning the QR code.</p>
+                        <p class="text-sm text-gray-500 mt-3">${onMac ? 'Getting ready to receive photos' : 'Starting wireless connection'}&#8230;</p>
+                        ${onMac ? '' : '<p class="text-xs mt-3" style="color:#d97706;max-width:260px;margin-left:auto;margin-right:auto;">&#128246; Make sure Wi-Fi is turned <strong>ON</strong> on your phone before scanning the QR code.</p>'}
                     </div>
                 </div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" id="wireless-cancel">Cancel</button>
-                <button type="button" id="wireless-switch-wired" style="margin:0 0.5rem;padding:6px 14px;font-size:0.8rem;color:#6b7280;background:#fff;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;white-space:nowrap;">&#128241; USB Cable Instead</button>
+                ${onMac ? '' : '<button type="button" id="wireless-switch-wired" style="margin:0 0.5rem;padding:6px 14px;font-size:0.8rem;color:#6b7280;background:#fff;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;white-space:nowrap;">&#128241; USB Cable Instead</button>'}
                 <button type="button" class="btn btn-primary" id="wireless-done" disabled>Done (0 photos received)</button>
             </div>
         </div>
@@ -6540,10 +6564,13 @@ async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
     }
 
     if (!startResult?.success) {
+        // The fallback tips below are Windows / Wi-Fi Direct specific.
+        const airdropFailed = onMac || startResult?.mode === 'airdrop';
         body.innerHTML = `
             <div class="text-center py-6">
-                <p class="text-sm font-semibold text-red-600 mb-2">Could not start wireless connection</p>
+                <p class="text-sm font-semibold text-red-600 mb-2">${airdropFailed ? 'Could not start AirDrop import' : 'Could not start wireless connection'}</p>
                 <p class="text-sm text-gray-600 mb-4">${escapeHtml(startResult?.error || 'Unknown error')}</p>
+                ${airdropFailed ? '' : `
                 <div class="text-left text-sm text-gray-600 bg-gray-50 rounded-lg p-3" style="max-width:400px;margin:0 auto;">
                     <p class="font-medium text-gray-700 mb-1">Try one of these instead:</p>
                     <ul style="list-style:disc;padding-left:1.25rem;line-height:2;">
@@ -6551,16 +6578,27 @@ async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
                         <li>Enable hotspot on your phone, connect this PC to it, then retry</li>
                         <li>If Windows Mobile Hotspot is on, turn it off and retry</li>
                     </ul>
-                </div>
+                </div>`}
             </div>
         `;
         doneBtn.style.display = 'none';
         return;
     }
 
+    const airdropMode = startResult.mode === 'airdrop';
     const { ssid, password, uploadUrl, wifiQr, urlQr } = startResult;
+    const receivedHtml = `
+        <div style="border-top:1px solid #f3f4f6;padding-top:0.75rem;">
+            <p id="wireless-received-badge" class="text-sm text-gray-500 mb-2">Waiting for photos&hellip;</p>
+            <div id="wireless-received-grid" class="flex flex-wrap gap-2"></div>
+        </div>
+    `;
 
-    body.innerHTML = `
+    body.innerHTML = airdropMode ? airdropInstructionsHtml(startResult.macName, {
+        title: 'AirDrop photos to this Mac',
+        shareStep: 'On your iPhone, select the photos and tap <strong>Share</strong>.',
+        arrivalStep: `Photos appear below as they arrive${startResult.maxFiles ? ` (up to ${startResult.maxFiles} per import)` : ''}.`,
+    }) + receivedHtml : `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.25rem;">
             <div class="text-center">
                 <p class="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">Step 1 &mdash; Join Wi-Fi</p>
@@ -6581,10 +6619,7 @@ async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
                 <p id="wireless-url-caption" class="text-xs text-gray-400 mt-2" style="display:none;word-break:break-all;line-height:1.4;">${escapeHtml(uploadUrl)}</p>
             </div>
         </div>
-        <div style="border-top:1px solid #f3f4f6;padding-top:0.75rem;">
-            <p id="wireless-received-badge" class="text-sm text-gray-500 mb-2">Waiting for photos&hellip;</p>
-            <div id="wireless-received-grid" class="flex flex-wrap gap-2"></div>
-        </div>
+        ${receivedHtml}
     `;
 
     // Two-stage QR: reveal the upload-page QR once the phone joins the Wi-Fi
@@ -6608,11 +6643,12 @@ async function openWirelessPhotoImportModal(onImportComplete, logDate = null) {
             if (r && r.connected) revealUploadQr(true);
         } catch (e) { /* ignore; fallback timer will reveal */ }
     };
-    if (typeof window.electronAPI.checkWirelessClientConnected === 'function') {
+    // AirDrop mode has no Wi-Fi network or upload page to wait for.
+    if (!airdropMode && typeof window.electronAPI.checkWirelessClientConnected === 'function') {
         connPollTimer = setInterval(pollConnection, 2000);
         pollConnection();
     }
-    qr2FallbackTimer = setTimeout(() => revealUploadQr(false), 12000);
+    if (!airdropMode) qr2FallbackTimer = setTimeout(() => revealUploadQr(false), 12000);
 
     modal.querySelector('#wireless-copy-pw')?.addEventListener('click', () => {
         navigator.clipboard?.writeText(password).then(() => {
@@ -8571,19 +8607,23 @@ async function openWirelessDocumentImportModal() {
     }
 
     closeAllModals();
+    const onMac = isMacDesktop();
     const modal = document.createElement('div');
     modal.className = 'modal active';
     modal.innerHTML = `
         <div class="modal-content" style="max-width:560px;">
             <h3>Add Document from Phone</h3>
             <p class="text-sm text-gray-600" style="margin-top:0;">
-                Your phone will connect to this PC wirelessly and open a document scanner in its browser.
+                ${onMac
+                    ? 'AirDrop a document from your iPhone to this Mac, then name it here.'
+                    : 'Your phone will connect to this PC wirelessly and open a document scanner in its browser.'}
             </p>
             <div id="wdoc-status" style="margin-top:12px;color:#6b7280;font-size:.85rem;">
-                Starting Wi-Fi Direct connection&hellip;
+                ${onMac ? 'Getting ready to receive documents' : 'Starting Wi-Fi Direct connection'}&hellip;
             </div>
             <div id="wdoc-qr-section" style="display:none;margin-top:16px;">
-                <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;">
+                <div id="wdoc-airdrop-info" style="display:none;"></div>
+                <div id="wdoc-qr-row" style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;">
                     <div style="text-align:center;">
                         <div class="text-xs text-gray-500 mb-1">1&nbsp;&nbsp;Join Wi-Fi</div>
                         <img id="wdoc-wifi-qr" src="" alt="Wi-Fi QR" style="width:140px;height:140px;border:1px solid #e5e7eb;border-radius:6px;">
@@ -8599,7 +8639,7 @@ async function openWirelessDocumentImportModal() {
                         <div id="wdoc-url-caption" class="text-xs text-gray-400 mt-1" style="display:none;">Scan on phone</div>
                     </div>
                 </div>
-                <div class="mt-3 p-3 bg-blue-50 border border-blue-200 rounded text-xs text-blue-700">
+                <div id="wdoc-wifi-warning" class="mt-3 p-3 bg-blue-50 border border-blue-200 rounded text-xs text-blue-700">
                     &#9888; Make sure Wi-Fi is <strong>turned on</strong> on your phone before scanning the Wi-Fi QR code.
                 </div>
                 <div id="wdoc-received-list" style="margin-top:12px;display:flex;flex-direction:column;gap:6px;"></div>
@@ -8661,9 +8701,24 @@ async function openWirelessDocumentImportModal() {
         return;
     }
 
+    // macOS: AirDrop instructions replace the Wi-Fi Direct QR codes. The
+    // received list, naming fields and Done/save below are shared.
+    const airdropMode = startResult.mode === 'airdrop';
     statusEl.style.display = 'none';
-    wifiQrImg.src = startResult.wifiQr;
-    ssidEl.textContent = `${startResult.ssid} · ${startResult.password}`;
+    if (airdropMode) {
+        modal.querySelector('#wdoc-qr-row').style.display = 'none';
+        modal.querySelector('#wdoc-wifi-warning').style.display = 'none';
+        const airdropInfo = modal.querySelector('#wdoc-airdrop-info');
+        airdropInfo.innerHTML = airdropInstructionsHtml(startResult.macName, {
+            title: 'AirDrop a document to this Mac',
+            shareStep: 'On your iPhone, open the document or photo and tap <strong>Share</strong>.',
+            arrivalStep: 'Documents appear below so you can name them.',
+        });
+        airdropInfo.style.display = '';
+    } else {
+        wifiQrImg.src = startResult.wifiQr;
+        ssidEl.textContent = `${startResult.ssid} · ${startResult.password}`;
+    }
     qrSection.style.display = '';
     doneBtn.style.display = '';
 
@@ -8691,11 +8746,12 @@ async function openWirelessDocumentImportModal() {
             if (r && r.connected) revealUploadQr(true);
         } catch (e) { /* ignore, fallback timer will reveal */ }
     };
-    if (typeof window.electronAPI.checkWirelessClientConnected === 'function') {
+    // AirDrop mode has no Wi-Fi network or scanner page to wait for.
+    if (!airdropMode && typeof window.electronAPI.checkWirelessClientConnected === 'function') {
         connPollTimer = setInterval(pollConnection, 2000);
         pollConnection();
     }
-    qr2FallbackTimer = setTimeout(() => revealUploadQr(false), 12000);
+    if (!airdropMode) qr2FallbackTimer = setTimeout(() => revealUploadQr(false), 12000);
 
     // Listen for received documents. Each gets an editable name field so the
     // inspector can name/rename it before saving (prompt() is unsupported in
