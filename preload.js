@@ -93,4 +93,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // arrive through onWirelessDocumentReceived.
   scanDocumentWithIphone: () => ipcRenderer.invoke('scan-document-with-iphone'),
   cancelDocumentScan: () => ipcRenderer.invoke('cancel-document-scan'),
+  // Encode arbitrary UTF-8 text as a QR PNG data URL (used for inspector profile share)
+  generateQrDataUrl: (text, options) => ipcRenderer.invoke('generate-qr-data-url', text, options),
 });
