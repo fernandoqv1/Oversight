@@ -5602,12 +5602,29 @@ function convertedImageToFile(converted, originalName) {
     return null;
 }
 
+// HEIC/HEIF is an ISO-BMFF container: bytes 4-7 are "ftyp" followed by a
+// brand. Sniffing catches HEIC data that arrives under a .jpg name or with a
+// blank MIME type (common on Windows, which has no built-in HEIC type).
+async function fileLooksLikeHeic(file) {
+    try {
+        const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+        if (head.length < 12) return false;
+        const ascii = (a, b) => String.fromCharCode(...head.slice(a, b));
+        if (ascii(4, 8) !== 'ftyp') return false;
+        const brand = ascii(8, 12).toLowerCase();
+        return brand.includes('hei') || brand.includes('hev') || brand === 'mif1' || brand === 'msf1';
+    } catch {
+        return false;
+    }
+}
+
 async function preparePhotoFilesForUpload(files) {
     const out = [];
     for (const file of files) {
         let useFile = file;
         const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
-        const isHeic = ext === 'heic' || ext === 'heif' || file.type === 'image/heic' || file.type === 'image/heif';
+        const isHeic = ext === 'heic' || ext === 'heif' || file.type === 'image/heic' || file.type === 'image/heif'
+            || await fileLooksLikeHeic(file);
         if (isHeic && window.electronAPI?.convertImageForUpload) {
             try {
                 const buf = await file.arrayBuffer();
