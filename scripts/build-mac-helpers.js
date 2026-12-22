@@ -31,10 +31,18 @@ function buildMacHelpers(rootDir) {
 
     console.log(`Building macOS helper ${name}…`);
     fs.mkdirSync(binDir, { recursive: true });
-    const result = spawnSync('xcrun', ['swiftc', '-swift-version', '5', '-O', source, '-o', binary], {
-      cwd: root,
-      encoding: 'utf8',
-    });
+    // Build both architectures so the Intel and Apple silicon apps can share it.
+    const slices = ['arm64', 'x86_64'].map((arch) => ({ arch, out: `${binary}-${arch}` }));
+    const run = (args) => spawnSync('xcrun', args, { cwd: root, encoding: 'utf8' });
+    let result;
+    for (const { arch, out } of slices) {
+      result = run(['swiftc', '-swift-version', '5', '-O', '-target', `${arch}-apple-macos12.0`, source, '-o', out]);
+      if (result.status !== 0) break;
+    }
+    if (result.status === 0) {
+      result = run(['lipo', '-create', ...slices.map((s) => s.out), '-output', binary]);
+    }
+    for (const { out } of slices) fs.rmSync(out, { force: true });
     if (result.status !== 0) {
       const reason = result.error ? result.error.message : (result.stderr || '').trim().split('\n').slice(-5).join('\n');
       console.warn(`Could not build ${name} (Scan with iPhone will be unavailable): ${reason}`);

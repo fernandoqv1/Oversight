@@ -2653,7 +2653,9 @@ function startAirdropDocumentInbox(sender) {
 // scan it gets back into a temp folder. Scans are delivered through the same
 // wireless-document-received event as AirDropped documents.
 
-const CONTINUITY_SCAN_HELPER = path.join(__dirname, 'mac-helpers', 'bin', 'continuity-scan');
+// Executables cannot run from inside app.asar, so packaged builds unpack the helper.
+const CONTINUITY_SCAN_HELPER = path.join(__dirname, 'mac-helpers', 'bin', 'continuity-scan')
+  .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 let continuityScanProc = null;
 
 function stopContinuityScan() {

@@ -12,7 +12,8 @@
     "verify-release": "node scripts/verify-release-artifacts.js",
     "build:dir": "electron-builder --win --dir",
     "release": "electron-builder --win --publish always",
-    "postinstall": "node scripts/postinstall.js"
+    "postinstall": "node scripts/postinstall.js",
+    "build:mac": "electron-builder --mac --publish never"
   },
   "keywords": [
     "oversight",
@@ -90,7 +91,31 @@
           ]
         }
       ],
-      "signAndEditExecutable": false
+      "signAndEditExecutable": false,
+      "extraResources": [
+        {
+          "from": "scripts/photo-bridge.ps1",
+          "to": "scripts/photo-bridge.ps1"
+        },
+        {
+          "from": "bin/libimobiledevice",
+          "to": "bin/libimobiledevice",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "bin/apple-drivers",
+          "to": "apple-drivers",
+          "filter": [
+            "**/*.msi"
+          ]
+        },
+        {
+          "from": "scripts/wifi-direct-bridge.ps1",
+          "to": "scripts/wifi-direct-bridge.ps1"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
@@ -104,30 +129,6 @@
     "portable": {
       "artifactName": "Oversight-Desktop-Portable-${version}.${ext}"
     },
-    "extraResources": [
-      {
-        "from": "scripts/photo-bridge.ps1",
-        "to": "scripts/photo-bridge.ps1"
-      },
-      {
-        "from": "bin/libimobiledevice",
-        "to": "bin/libimobiledevice",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "bin/apple-drivers",
-        "to": "apple-drivers",
-        "filter": [
-          "**/*.msi"
-        ]
-      },
-      {
-        "from": "scripts/wifi-direct-bridge.ps1",
-        "to": "scripts/wifi-direct-bridge.ps1"
-      }
-    ],
     "publish": [
       {
         "provider": "github",
@@ -135,6 +136,39 @@
         "repo": "Oversight",
         "releaseType": "release"
       }
-    ]
+    ],
+    "mac": {
+      "category": "public.app-category.business",
+      "artifactName": "Oversight-Desktop-${version}-${arch}.${ext}",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "files": [
+        "!bin/**"
+      ],
+      "asarUnpack": [
+        "mac-helpers/bin/**"
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Oversight closes the Downloads window that Finder opens when an AirDrop import arrives.",
+        "NSDownloadsFolderUsageDescription": "Oversight imports photos and documents that you AirDrop to this Mac from the Downloads folder."
+      }
+    }
   }
 }

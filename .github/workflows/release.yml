@@ -1,0 +1,113 @@
+name: Build and release
+
+# Release branches: build and verify only.
+# Tags (v1.2.3): build, verify, then publish the GitHub Release that installed apps update from.
+on:
+  push:
+    branches: ['release/**']
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, name: windows, script: 'build:win', yml: latest.yml }
+          - { os: macos-latest, name: macos, script: 'build:mac', yml: latest-mac.yml }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check bundled Windows iPhone tools
+        if: matrix.name == 'windows'
+        shell: bash
+        run: test -s bin/libimobiledevice/idevice_id.exe && test -s bin/apple-drivers/AppleMobileDeviceSupport64.msi
+      - name: Check Mac scan helper
+        if: matrix.name == 'macos'
+        run: lipo mac-helpers/bin/continuity-scan -verify_arch arm64 x86_64
+      - name: Build
+        run: npm run ${{ matrix.script }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify update metadata
+        shell: bash
+        run: node scripts/verify-update-metadata.js dist "$(node -p "require('./package.json').version")" ${{ matrix.yml }}
+      - name: Check the packaged Windows app
+        if: matrix.name == 'windows'
+        shell: bash
+        run: |
+          res=dist/win-unpacked/resources
+          for f in scripts/photo-bridge.ps1 scripts/wifi-direct-bridge.ps1 bin/libimobiledevice/idevice_id.exe apple-drivers/AppleMobileDeviceSupport64.msi; do
+            test -s "$res/$f" || { echo "Missing $f"; exit 1; }
+          done
+          npx asar list "$res/app.asar" > asar.txt
+          for m in electron-updater heic-convert busboy qrcode jscanify; do
+            grep -q "node_modules.$m.package.json" asar.txt || { echo "Missing module $m"; exit 1; }
+          done
+          "dist/win-unpacked/Oversight Desktop.exe" > app.log 2>&1 &
+          sleep 20
+          cat app.log
+          tasklist | grep -i "Oversight Desktop.exe"
+          taskkill //F //IM "Oversight Desktop.exe"
+          ! grep -E "Cannot find module|Uncaught" app.log
+      - name: Check the packaged Mac apps
+        if: matrix.name == 'macos'
+        run: |
+          for app in dist/mac*/*.app; do
+            codesign --verify --deep --strict "$app"
+            test -x "$app/Contents/Resources/app.asar.unpacked/mac-helpers/bin/continuity-scan"
+          done
+          app="dist/mac-arm64/Oversight Desktop.app"
+          "$app/Contents/MacOS/Oversight Desktop" > /tmp/app.log 2>&1 &
+          pid=$!
+          sleep 20
+          cat /tmp/app.log
+          kill -0 $pid
+          kill $pid
+          ! grep -E "Cannot find module|Uncaught" /tmp/app.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.zip
+            dist/*.blockmap
+            dist/latest*.yml
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Verify all files against the tagged version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "$TAG" = "v$version"
+          node scripts/verify-update-metadata.js out "$version" latest.yml latest-mac.yml
+          ls -l out
+      - name: Upload as a draft, then publish once every file is in place
+        run: |
+          notes="docs/releases/$TAG.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$TAG" out/* --draft --verify-tag --title "Oversight Desktop $TAG" "$@"
+          gh release edit "$TAG" --draft=false --latest
